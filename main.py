@@ -14,7 +14,6 @@ from copy import deepcopy
 from bakery import assert_equal
 from drafter import (
     Button, CheckBox, Div, Download, DrafterBinaryFile, FileUpload,
-    Header, Image, Label, Page, SelectBox, Text, TextArea, TextBox, DateInput,
     Header, Image, Label, Page, RawHTML, SelectBox, Text, TextArea, TextBox, DateInput,
     add_website_css, route, set_site_information, set_website_title,
     start_server,
@@ -25,7 +24,6 @@ MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_SESSION_BYTES = 30 * 1024 * 1024
 # Parentheses group these menu options into a tuple. Its order stays fixed when forms reuse it.
 FREQUENCIES = ("Once", "Monthly", "Yearly","Weekly")
-LIFECYCLES = ("Active", "Retired", "Discontinued", "Testing")
 LIFECYCLES = ("Active", "Retired", "In-Development", "Custom Order", "Other")
 BUDGET_CATEGORIES = ("Material", "Printers", "Maintenance Materials", "Filament", "Licensing",
                      "Online Subscriptions", "Legal Fees", "Payroll", "Event", "Travel", "Other")
@@ -172,7 +170,6 @@ def whole_number(value: str) -> int:
     """Require a whole, nonnegative inventory count."""
     if not value.strip().isdigit():
         raise ValueError("Stock and target must be whole numbers of zero or more.")
-    return int(value)
     number = int(value)
     if number > MAX_STOCK:
         raise ValueError("Stock and target must be between 0 and 999.")
@@ -268,7 +265,6 @@ def shell(state: State, title: str, content: list) -> Page:
     """Wrap each distinct page in shared navigation and a session notice."""
     navigation = Div([
         Button("Overview", index), Button("Files", files),
-        Button("Filament", filament), Button("Products", products),
         Button("Filament", filament), Button("Inventory", products),
         Button("Budget", budget), Button("To-Do", todos),
     ], classes="nav")
@@ -283,7 +279,6 @@ def shell(state: State, title: str, content: list) -> Page:
         body.insert(0, Button(action.text, action.url, **settings))
     if state.message:
         message_class = "message error" if state.message_is_error else "message"
-        body.append(Div(state.message, classes="message", role="status"))
         body.append(Div(state.message, classes=message_class, role="status"))
     # After a validation error, put the previous answers back into the form.
     form_page = title.startswith(("Add ", "Edit ", "Upload model"))
@@ -337,7 +332,6 @@ def index(state: State,
         Text("Files, materials, products and money — one place to keep track."),
         Div([metric("Stored file versions", str(len(state.files))),
              metric("Filament spools", str(spool_count)),
-             metric("Product / consumable units", str(product_count)),
              metric("Inventory units", str(product_count)),
              metric("Recorded balance", money(balance))], classes="cards"),
         Div([Header("Stock to replenish", 2)] + (low_stock or [Text("No low-stock items.")]), classes="card"),
@@ -363,14 +357,11 @@ def files(state: State,
                           content_type="application/octet-stream") if item.content
                  else Text("Catalog details only — upload the actual model to enable download.")),
                 Button("Edit details", file_form, {"uid": item.uid}),
-            ], classes="card " + status.lower()))
             ], classes="card " + status.lower().replace(" ", "-")))
     return shell(state, "File library", [
         Button("Upload a file", file_form, {"uid": 0}),
         exchange_controls(state, "files"),
         Button("Upload multiple files", batch_file_form),
-        Div([field("Search files, versions or notes", TextBox("query", state.file_query)),
-             field("Status", SelectBox("status", ["All"] + list(LIFECYCLES), state.file_status)),
         Div([field("Search files, versions or notes", search_input(state.file_query, state.files, "files")),
              field("Status", SelectBox("status", ["All"] + list(LIFECYCLES + LEGACY_STATUSES), state.file_status)),
              Button("Search files", search_files)], classes="filters"),
@@ -383,7 +374,6 @@ def search_files(state: State, query: str, status: str,
                 **unused: object) -> Page:
     """Update file filters without changing stored file contents."""
     state.file_query = query
-    state.file_status = status if status in ("All",) + LIFECYCLES else "All"
     state.file_status = status if status in ("All",) + LIFECYCLES + LEGACY_STATUSES else "All"
     state.message = ""
     state.message_is_error = False
@@ -435,17 +425,14 @@ def file_form(state: State, uid: int,
 
 @route
 def upload_file(state: State, upload: DrafterBinaryFile | None,
-                category: str, version: str, notes: str, active: bool, retired: bool = False,
                 category: str, version: str, notes: str, active: bool = True, retired: bool = False,
                 discontinued: bool = False, testing: bool = False,
-                **unused: object) -> Page:
                 lifecycle: str = "", **unused: object) -> Page:
     """Validate an upload, then retain its exact bytes in session state."""
     # locals() gives the form helper a dictionary of this call's names and values.
     # The helper picks out editable values so the user can correct one field and resubmit.
     remember_form(state, "file", locals())
     try:
-        lifecycle = chosen_lifecycle(active, retired, discontinued, testing)
         lifecycle = valid_lifecycle(lifecycle) if lifecycle else chosen_lifecycle(active, retired, discontinued, testing)
     except ValueError as error:
         state.message = str(error)
@@ -489,15 +476,12 @@ def upload_file(state: State, upload: DrafterBinaryFile | None,
 
 @route
 def save_file_details(state: State, uid: int, category: str,
-                      version: str, notes: str, active: bool, retired: bool = False,
                       version: str, notes: str, active: bool = True, retired: bool = False,
                 discontinued: bool = False, testing: bool = False,
-                **unused: object) -> Page:
                 lifecycle: str = "", **unused: object) -> Page:
     """Edit version metadata or retire a file without destroying it."""
     remember_form(state, "file", locals())
     try:
-        lifecycle = chosen_lifecycle(active, retired, discontinued, testing)
         lifecycle = valid_lifecycle(lifecycle) if lifecycle else chosen_lifecycle(active, retired, discontinued, testing)
     except ValueError as error:
         state.message = str(error)
@@ -555,7 +539,6 @@ def stock_card(item: StockItem, kind: str) -> Div:
                 Button("− 1", change_stock, {"kind": kind, "uid": item.uid, "delta": -1}),
                 Button("+ 1", change_stock, {"kind": kind, "uid": item.uid, "delta": 1}),
                 Button("Details / edit", stock_form, {"kind": kind, "uid": item.uid})],
-               classes="card " + item.lifecycle.lower())
                classes="card " + item.lifecycle.lower().replace(" ", "-"))
 
 
@@ -570,7 +553,6 @@ def filament(state: State,
     return shell(state, "Filament inventory", [
         Button("Add filament", stock_form, {"kind": "filament", "uid": 0}),
         exchange_controls(state, "filaments"),
-        Div([field("Search material, brand, color or location", TextBox("query", state.filament_query)),
         Div([field("Search material, brand, color or location", search_input(state.filament_query, state.filaments, "filament")),
              Button("Search filament", search_filament)], classes="filters"),
         Div(cards or [Text("No matching filament. Add a spool type to begin.")], classes="cards"),
@@ -605,16 +587,12 @@ def products(state: State,
         categories.append(state.product_category)
     if state.product_price not in prices:
         prices.append(state.product_price)
-    return shell(state, "Products & consumables", [
-        Button("Add product", stock_form, {"kind": "product", "uid": 0}),
     return shell(state, "Inventory", [
         Button("Add inventory item", stock_form, {"kind": "product", "uid": 0}),
         exchange_controls(state, "products"),
-        Div([field("Search products", TextBox("query", state.product_query)),
         Div([field("Search inventory", search_input(state.product_query, state.products, "products")),
              field("Category", SelectBox("category", categories, state.product_category)),
              field("Selling price", SelectBox("price", prices, state.product_price)),
-             Button("Filter products", search_products)], classes="filters"),
              Button("Filter inventory", search_products)], classes="filters"),
         Div(cards or [Text("No matching products. Add a product or clear the filters.")], classes="cards"),
     ])
@@ -684,8 +662,6 @@ def stock_form(state: State, kind: str, uid: int, **unused: object) -> Page:
                                                 item.category if item else "Figures")))
         content.extend(lifecycle_fields(item.lifecycle if item else "Active"))
     content.extend([
-        field("Current stock", TextBox("quantity", str(item.quantity) if item else "0", kind="number", min=0, step=1)),
-        field("Target stock", TextBox("target", str(item.target) if item else "0", kind="number", min=0, step=1)),
         field("Current stock", TextBox("quantity", str(item.quantity) if item else "0", kind="number", min=0, max=MAX_STOCK, step=1)),
         field("Target stock", TextBox("target", str(item.target) if item else "0", kind="number", min=0, max=MAX_STOCK, step=1)),
         field("Notes / drying status / details", TextArea("notes", item.notes if item else "")),
@@ -698,7 +674,6 @@ def stock_form(state: State, kind: str, uid: int, **unused: object) -> Page:
     if item:
         content.append(Button("Remove catalog entry…", confirm_remove, {"kind": kind, "uid": uid}))
     label = "filament" if kind == "filament" else "inventory item"
-    return shell(state, ("Edit " if item else "Add ") + kind, [Div(content, classes="card")])
     return shell(state, ("Edit " if item else "Add ") + label, [Div(content, classes="card")])
 
 
@@ -747,7 +722,6 @@ def save_filament(state: State, uid: int, brand: str, material: str, color: str,
                         raise ValueError("That spool type already exists; adjust its quantity instead.")
                     # Check the combined count before changing the existing spool record.
                     combined = whole_number(str(other.quantity + count))
-                    other.quantity += count
                     other.quantity = combined
                     state.message = "Matching spool type found; quantity added to its existing entry."
                     state.message_is_error = False
@@ -791,7 +765,6 @@ def save_product(state: State, uid: int, name: str, category: str,
                  price: str, quantity: str, target: str, location: str = "",
                  notes: str = "", linked_file: str = "None", photo: DrafterBinaryFile | None = None,
                  active: bool = True, retired: bool = False, discontinued: bool = False, testing: bool = False,
-                **unused: object) -> Page:
                 lifecycle: str = "", **unused: object) -> Page:
     """Save a product tile without linking stock changes to money."""
     remember_form(state, "stock", locals())
@@ -806,13 +779,11 @@ def save_product(state: State, uid: int, name: str, category: str,
         file_id = 0 if linked_file == "None" else int(linked_file.split(":")[0])
         if file_id and get_file(state, file_id) is None:
             raise ValueError("Choose an existing model file.")
-        lifecycle = chosen_lifecycle(active, retired, discontinued, testing)
         lifecycle = valid_lifecycle(lifecycle) if lifecycle else chosen_lifecycle(active, retired, discontinued, testing)
         replacement = StockItem(uid or allocate_id(state), name.strip(), category.strip(), count,
                                 desired, cents, "", "", "", location.strip(), notes.strip(), picture, file_id)
         replacement.lifecycle = lifecycle
         replace_stock(state.products, replacement)
-        state.message = "Product inventory saved."
         state.message = "Inventory saved."
         state.message_is_error = False
         return products(state)
@@ -949,7 +920,6 @@ def budget(state: State, **unused: object) -> Page:
              "This is cash flow, not accounting profit."),
         Button("Add income / cost", entry_form, {"uid": 0}),
         exchange_controls(state, "budget"), monthly_chart(state),
-        Div([field("Search budget records", TextBox("query", state.budget_query)),
         Div([field("Search budget records", search_input(state.budget_query, state.entries, "budget")),
              Button("Search budget", search_budget)], classes="filters"),
         Div([field("Opening balance ($)", TextBox("opening", f"{state.opening_balance / 100:.2f}")),
@@ -1020,9 +990,6 @@ def entry_form(state: State, uid: int,
             Text("Use Paid for an actual payment/receipt. Recurring entries are Planned commitments; "
                  "record each payment separately using its payment button."),
             field("Description", TextBox("description", entry.description if entry else "")),
-            field("Category", preset("category", ["Supplies", "Filament", "Equipment", "Licensing",
-                                                   "Rent", "Utilities", "Sales", "Other"],
-                                      entry.category if entry else "Supplies")),
             field("Category", preset("category", list(BUDGET_CATEGORIES),
                                       entry.category if entry else "Material")),
             field("Amount ($)", TextBox("amount",
@@ -1259,11 +1226,6 @@ def preset(name: str, options: list[str], current: str) -> SelectBox:
 
 
 def lifecycle_fields(current: str) -> list:
-    """Render explicit checkboxes; the save route rejects conflicting choices."""
-    result = [Text("Status — select exactly one checkbox.")]
-    for value in LIFECYCLES:
-        result.append(field(value, CheckBox(value.lower(), current == value)))
-    return result
     """Show the requested choices and preserve a status saved by an older version."""
     return [field("Status", preset("lifecycle", list(LIFECYCLES), current))]
 
@@ -1280,7 +1242,6 @@ def chosen_lifecycle(active: bool, retired: bool, discontinued: bool, testing: b
     selected = []
     # Pair each status label with its checkbox in the same order as the form.
     # zip takes one item from each sequence per step, such as ('Retired', True).
-    for name, enabled in zip(LIFECYCLES, (active, retired, discontinued, testing)):
     for name, enabled in zip(("Active", "Retired", "Discontinued", "Testing"), (active, retired, discontinued, testing)):
         if enabled:
             selected.append(name)
@@ -1427,7 +1388,6 @@ def import_form(state: State, kind: str, **unused: object) -> Page:
         Text("Files CSV contains catalog details only; upload the actual model files separately."),
         Text("Inventory matches brand/material/color or product name. Files match filename + version. "
              "Budget and tasks append new records each time; importing them twice creates duplicates."),
-        Text("Status: Active, Retired, Discontinued or Testing. Budget: Income/Expense, Planned/Paid, "
         Text("Status: Active, Retired, In-Development, Custom Order or Other. Budget: Income/Expense, Planned/Paid, "
              "Once/Monthly/Yearly. Dates: YYYY-MM-DD. Booleans: true/false. Prices and amounts are dollars."),
         Text("CSV omits photos, model bytes, product-to-file links and opening balance. "
@@ -1461,7 +1421,6 @@ def import_row(state: State, kind: str, row: dict, mode: str) -> None:
         else:
             name, category, status = row["name"], row["category"], row["status"]
             price, items = parse_money(row["price"]), state.products
-            if not name or not category or category == "All" or status not in LIFECYCLES:
             if not name or not category or category == "All" or status not in LIFECYCLES + LEGACY_STATUSES:
                 raise ValueError("Provide a name, category and valid lifecycle status.")
         old = None
@@ -1470,7 +1429,6 @@ def import_row(state: State, kind: str, row: dict, mode: str) -> None:
                 old = item
         if old:
             # Add counts for a shipment. Replace counts for a full inventory recount.
-            old.quantity = old.quantity + quantity if mode == "Add counts" else quantity
             old.quantity = whole_number(str(old.quantity + quantity)) if mode == "Add counts" else quantity
             old.target, old.price, old.category = target, price, category
             old.lifecycle, old.notes = status, row["notes"]
@@ -1480,7 +1438,6 @@ def import_row(state: State, kind: str, row: dict, mode: str) -> None:
                                    "", row["notes"], "", 0, status))
     elif kind == "files":
         if (not row["filename"].lower().endswith((".stl", ".3mf", ".gcode"))
-                or not row["version"] or row["status"] not in LIFECYCLES):
                 or not row["version"] or row["status"] not in LIFECYCLES + LEGACY_STATUSES):
             raise ValueError("Filename, version and valid status are required.")
         for item in state.files:
@@ -1694,7 +1651,6 @@ body { background:#f3f5f2; color:#19342e; font-family:Segoe UI, sans-serif; }
 .hub .card { border-top:5px solid #168a86; }
 .hub .retired { border-color:#8290a3; background:#edf0f5; }
 .hub .discontinued { border-color:#be4551; background:#fff0f1; }
-.hub .testing { border-color:#c4911b; background:#fff8dd; }
 .hub .testing, .hub .in-development { border-color:#c4911b; background:#fff8dd; }
 .status-label { font-weight:700; margin:8px 0; }
 .bar { height:16px; background:#168a86; border-radius:3px; min-width:1px; }
