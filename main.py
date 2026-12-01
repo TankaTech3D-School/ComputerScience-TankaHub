@@ -9,20 +9,27 @@ import re
 import sys
 import csv
 import io
+from html import escape
 from copy import deepcopy
 from bakery import assert_equal
 from drafter import (
     Button, CheckBox, Div, Download, DrafterBinaryFile, FileUpload,
     Header, Image, Label, Page, SelectBox, Text, TextArea, TextBox, DateInput,
+    Header, Image, Label, Page, RawHTML, SelectBox, Text, TextArea, TextBox, DateInput,
     add_website_css, route, set_site_information, set_website_title,
     start_server,
 )
 
+MAX_STOCK = 999
 MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_SESSION_BYTES = 30 * 1024 * 1024
 # Parentheses group these menu options into a tuple. Its order stays fixed when forms reuse it.
 FREQUENCIES = ("Once", "Monthly", "Yearly","Weekly")
 LIFECYCLES = ("Active", "Retired", "Discontinued", "Testing")
+LIFECYCLES = ("Active", "Retired", "In-Development", "Custom Order", "Other")
+BUDGET_CATEGORIES = ("Material", "Printers", "Maintenance Materials", "Filament", "Licensing",
+                     "Online Subscriptions", "Legal Fees", "Payroll", "Event", "Travel", "Other")
+LEGACY_STATUSES = ("Discontinued", "Testing")
 
 
 # The dataclass decorator builds an initializer from the typed fields below.
@@ -119,6 +126,7 @@ class State:
     pending_rows: list[dict] = data_field(default_factory=list)
     pending_kind: str = ""
     pending_mode: str = "Replace counts"
+    message_is_error: bool = False
 
 
 def new_state() -> State:
@@ -165,6 +173,10 @@ def whole_number(value: str) -> int:
     if not value.strip().isdigit():
         raise ValueError("Stock and target must be whole numbers of zero or more.")
     return int(value)
+    number = int(value)
+    if number > MAX_STOCK:
+        raise ValueError("Stock and target must be between 0 and 999.")
+    return number
 
 
 def valid_date(value: str) -> date:
@@ -208,6 +220,25 @@ def test_helper_examples() -> None:
     assert_equal(matches("PETG", "Bambu PLA Black"), False)
 
 
+def search_input(query: str, records: list, kind: str) -> Div:
+    """Offer saved names and related topics while the user types."""
+    suggestions = []
+    for item in records:
+        name = item.filename if kind == "files" else item.description if kind == "budget" else item.name
+        topics = [name, item.category, item.notes]
+        if kind == "filament":
+            topics.extend([item.brand, item.material, item.color])
+        for topic in topics:
+            if topic and topic not in suggestions:
+                suggestions.append(topic)
+    # A datalist is a standard HTML suggestion menu connected by the input's list attribute.
+    # Escape record text before putting it in HTML so names containing quotes or < display safely.
+    options = "".join('<option value="' + escape(value, quote=True) + '"></option>' for value in suggestions)
+    return Div([TextBox("query", query, list="search-suggestions", autocomplete="off"),
+                RawHTML('<datalist id="search-suggestions">' + options + '</datalist>'),
+                Text("Type part of a name, category or note. Choose a suggestion, then press Enter or Search.")])
+
+
 def field(label: str, component: object) -> Div:
     """Keep form labels visible and consistently spaced."""
     # Drafter supplies an internal field name as the default accessible name.
@@ -216,17 +247,44 @@ def field(label: str, component: object) -> Div:
     return Div([Label(label, component), component], classes="field")
 
 
+def enter_action(content: list) -> Button | None:
+    """Find the form's main action so Enter searches or saves the current page."""
+    actions = ("search_files", "search_filament", "search_products", "search_budget",
+               "save_file_details", "upload_file", "save_filament", "save_product",
+               "save_entry", "record_payment", "add_todo", "preview_import", "batch_upload")
+    for component in content:
+        if isinstance(component, Button) and component.url in actions:
+            return component
+        # Div components can contain lists inside their content list.
+        children = component.content if isinstance(component, Div) else component
+        if isinstance(children, list):
+            found = enter_action(children)
+            if found is not None:
+                return found
+    return None
+
+
 def shell(state: State, title: str, content: list) -> Page:
     """Wrap each distinct page in shared navigation and a session notice."""
     navigation = Div([
         Button("Overview", index), Button("Files", files),
         Button("Filament", filament), Button("Products", products),
+        Button("Filament", filament), Button("Inventory", products),
         Button("Budget", budget), Button("To-Do", todos),
     ], classes="nav")
     body = [Div("TANKA / BUSINESS WORKSPACE", classes="brand"),
             navigation, Header(title)]
+    # Browsers use the first submit button when Enter is pressed in a text input.
+    # Put a hidden copy of this page's Search/Save button before navigation.
+    action = enter_action(content)
+    if action is not None:
+        settings = action.extra_settings.copy()
+        settings.update({"style": "display:none", "tabindex": -1})
+        body.insert(0, Button(action.text, action.url, **settings))
     if state.message:
+        message_class = "message error" if state.message_is_error else "message"
         body.append(Div(state.message, classes="message", role="status"))
+        body.append(Div(state.message, classes=message_class, role="status"))
     # After a validation error, put the previous answers back into the form.
     form_page = title.startswith(("Add ", "Edit ", "Upload model"))
     if form_page and state.draft:
@@ -273,13 +331,18 @@ def index(state: State,
             low_stock.append(Text(f"Product · {item.name}: {item.quantity} / {item.target}"))
     # Unpack the three amounts returned together as a tuple for the dashboard.
     income, expenses, balance = totals(state)
+    # Show unfinished work on Overview so the next action is visible immediately.
+    open_tasks = [Text(task.text) for task in state.todos if not task.done]
     return shell(state, "Your workshop, at a glance", [
         Text("Files, materials, products and money — one place to keep track."),
         Div([metric("Stored file versions", str(len(state.files))),
              metric("Filament spools", str(spool_count)),
              metric("Product / consumable units", str(product_count)),
+             metric("Inventory units", str(product_count)),
              metric("Recorded balance", money(balance))], classes="cards"),
         Div([Header("Stock to replenish", 2)] + (low_stock or [Text("No low-stock items.")]), classes="card"),
+        Div([Header("Tasks to do", 2)] + (open_tasks or [Text("No open tasks.")]) +
+            [Button("Manage tasks", todos)], classes="card"),
         Text(f"Through {state.report_date}: income {money(income)} · paid expenses {money(expenses)}"),
     ])
 
@@ -301,12 +364,15 @@ def files(state: State,
                  else Text("Catalog details only — upload the actual model to enable download.")),
                 Button("Edit details", file_form, {"uid": item.uid}),
             ], classes="card " + status.lower()))
+            ], classes="card " + status.lower().replace(" ", "-")))
     return shell(state, "File library", [
         Button("Upload a file", file_form, {"uid": 0}),
         exchange_controls(state, "files"),
         Button("Upload multiple files", batch_file_form),
         Div([field("Search files, versions or notes", TextBox("query", state.file_query)),
              field("Status", SelectBox("status", ["All"] + list(LIFECYCLES), state.file_status)),
+        Div([field("Search files, versions or notes", search_input(state.file_query, state.files, "files")),
+             field("Status", SelectBox("status", ["All"] + list(LIFECYCLES + LEGACY_STATUSES), state.file_status)),
              Button("Search files", search_files)], classes="filters"),
         Div(cards or [Text("No files match. Upload an STL, 3MF or G-code file to begin.")], classes="cards"),
     ])
@@ -318,7 +384,9 @@ def search_files(state: State, query: str, status: str,
     """Update file filters without changing stored file contents."""
     state.file_query = query
     state.file_status = status if status in ("All",) + LIFECYCLES else "All"
+    state.file_status = status if status in ("All",) + LIFECYCLES + LEGACY_STATUSES else "All"
     state.message = ""
+    state.message_is_error = False
     return files(state)
 
 
@@ -348,6 +416,7 @@ def file_form(state: State, uid: int,
     item = get_file(state, uid)
     if uid and item is None:
         state.message = "That file no longer exists."
+        state.message_is_error = True
         return files(state)
     content = [field("Category", TextBox("category", item.category if item else "Models")),
                field("Version label", TextBox("version", item.version if item else "v1")),
@@ -367,28 +436,37 @@ def file_form(state: State, uid: int,
 @route
 def upload_file(state: State, upload: DrafterBinaryFile | None,
                 category: str, version: str, notes: str, active: bool, retired: bool = False,
+                category: str, version: str, notes: str, active: bool = True, retired: bool = False,
                 discontinued: bool = False, testing: bool = False,
                 **unused: object) -> Page:
+                lifecycle: str = "", **unused: object) -> Page:
     """Validate an upload, then retain its exact bytes in session state."""
     # locals() gives the form helper a dictionary of this call's names and values.
     # The helper picks out editable values so the user can correct one field and resubmit.
     remember_form(state, "file", locals())
     try:
         lifecycle = chosen_lifecycle(active, retired, discontinued, testing)
+        lifecycle = valid_lifecycle(lifecycle) if lifecycle else chosen_lifecycle(active, retired, discontinued, testing)
     except ValueError as error:
         state.message = str(error)
+        state.message_is_error = True
         return file_form(state, 0)
     used = sum(len(item.content) for item in state.files)
     if upload is None:
         state.message = "Choose a file first."
+        state.message_is_error = True
     elif not upload.filename.lower().endswith((".stl", ".3mf", ".gcode")):
         state.message = "Choose an STL, 3MF or G-code file."
+        state.message_is_error = True
     elif not upload.content or len(upload.content) > MAX_FILE_BYTES:
         state.message = "Choose a nonempty file no larger than 10 MiB."
+        state.message_is_error = True
     elif used + len(upload.content) > MAX_SESSION_BYTES:
         state.message = "This prototype allows 30 MiB of model uploads per session."
+        state.message_is_error = True
     elif not category.strip() or not version.strip():
         state.message = "Category and version are required."
+        state.message_is_error = True
     else:
         # Normalize path separators: retain the filename, never a local path.
         filename = upload.filename.replace("\\", "/").split("/")[-1]
@@ -396,6 +474,7 @@ def upload_file(state: State, upload: DrafterBinaryFile | None,
             if old.filename == filename and old.version == version.strip() and not old.content:
                 old.content = upload.content
                 state.message = "Model attached to its imported catalog record."
+                state.message_is_error = False
                 state.draft = {}
                 return files(state)
         state.files.append(ModelFile(allocate_id(state), filename, upload.content,
@@ -403,6 +482,7 @@ def upload_file(state: State, upload: DrafterBinaryFile | None,
                                      lifecycle != "Retired", lifecycle))
         state.draft = {}
         state.message = "File version stored for this session."
+        state.message_is_error = False
         return files(state)
     return file_form(state, 0)
 
@@ -410,23 +490,29 @@ def upload_file(state: State, upload: DrafterBinaryFile | None,
 @route
 def save_file_details(state: State, uid: int, category: str,
                       version: str, notes: str, active: bool, retired: bool = False,
+                      version: str, notes: str, active: bool = True, retired: bool = False,
                 discontinued: bool = False, testing: bool = False,
                 **unused: object) -> Page:
+                lifecycle: str = "", **unused: object) -> Page:
     """Edit version metadata or retire a file without destroying it."""
     remember_form(state, "file", locals())
     try:
         lifecycle = chosen_lifecycle(active, retired, discontinued, testing)
+        lifecycle = valid_lifecycle(lifecycle) if lifecycle else chosen_lifecycle(active, retired, discontinued, testing)
     except ValueError as error:
         state.message = str(error)
+        state.message_is_error = True
         return file_form(state, uid)
     item = get_file(state, uid)
     if item is None or not category.strip() or not version.strip():
         state.message = "Select an existing file and fill in category and version."
+        state.message_is_error = True
     else:
         item.category, item.version = category.strip(), version.strip()
         item.notes, item.active = notes.strip(), lifecycle != "Retired"
         item.lifecycle = lifecycle
         state.message = "File details updated."
+        state.message_is_error = False
     return files(state)
 
 
@@ -470,6 +556,7 @@ def stock_card(item: StockItem, kind: str) -> Div:
                 Button("+ 1", change_stock, {"kind": kind, "uid": item.uid, "delta": 1}),
                 Button("Details / edit", stock_form, {"kind": kind, "uid": item.uid})],
                classes="card " + item.lifecycle.lower())
+               classes="card " + item.lifecycle.lower().replace(" ", "-"))
 
 
 @route
@@ -484,6 +571,7 @@ def filament(state: State,
         Button("Add filament", stock_form, {"kind": "filament", "uid": 0}),
         exchange_controls(state, "filaments"),
         Div([field("Search material, brand, color or location", TextBox("query", state.filament_query)),
+        Div([field("Search material, brand, color or location", search_input(state.filament_query, state.filaments, "filament")),
              Button("Search filament", search_filament)], classes="filters"),
         Div(cards or [Text("No matching filament. Add a spool type to begin.")], classes="cards"),
     ])
@@ -519,11 +607,15 @@ def products(state: State,
         prices.append(state.product_price)
     return shell(state, "Products & consumables", [
         Button("Add product", stock_form, {"kind": "product", "uid": 0}),
+    return shell(state, "Inventory", [
+        Button("Add inventory item", stock_form, {"kind": "product", "uid": 0}),
         exchange_controls(state, "products"),
         Div([field("Search products", TextBox("query", state.product_query)),
+        Div([field("Search inventory", search_input(state.product_query, state.products, "products")),
              field("Category", SelectBox("category", categories, state.product_category)),
              field("Selling price", SelectBox("price", prices, state.product_price)),
              Button("Filter products", search_products)], classes="filters"),
+             Button("Filter inventory", search_products)], classes="filters"),
         Div(cards or [Text("No matching products. Add a product or clear the filters.")], classes="cards"),
     ])
 
@@ -534,6 +626,7 @@ def search_products(state: State, query: str, category: str, price: str,
     """Combine product text, category and price filters."""
     state.product_query, state.product_category, state.product_price = query, category, price
     state.message = ""
+    state.message_is_error = False
     return products(state)
 
 def test_search_routes() -> None:
@@ -564,6 +657,7 @@ def stock_form(state: State, kind: str, uid: int, **unused: object) -> Page:
     item = find_stock(state, kind, uid)
     if uid and item is None:
         state.message = "That inventory record no longer exists."
+        state.message_is_error = True
         return index(state)
     content = []
     if kind == "filament":
@@ -592,14 +686,20 @@ def stock_form(state: State, kind: str, uid: int, **unused: object) -> Page:
     content.extend([
         field("Current stock", TextBox("quantity", str(item.quantity) if item else "0", kind="number", min=0, step=1)),
         field("Target stock", TextBox("target", str(item.target) if item else "0", kind="number", min=0, step=1)),
+        field("Current stock", TextBox("quantity", str(item.quantity) if item else "0", kind="number", min=0, max=MAX_STOCK, step=1)),
+        field("Target stock", TextBox("target", str(item.target) if item else "0", kind="number", min=0, max=MAX_STOCK, step=1)),
         field("Notes / drying status / details", TextArea("notes", item.notes if item else "")),
         field("Optional PNG or JPEG photo (up to 2 MiB)", FileUpload("photo", accept=".png,.jpg,.jpeg")),
         Text("Leave the photo empty to keep the existing picture."),
         Button("Save inventory", save_filament if kind == "filament" else save_product, {"uid": uid}),
     ])
+    content.append(Button("Back to filament" if kind == "filament" else "Back to inventory",
+                          filament if kind == "filament" else products))
     if item:
         content.append(Button("Remove catalog entry…", confirm_remove, {"kind": kind, "uid": uid}))
+    label = "filament" if kind == "filament" else "inventory item"
     return shell(state, ("Edit " if item else "Add ") + kind, [Div(content, classes="card")])
+    return shell(state, ("Edit " if item else "Add ") + label, [Div(content, classes="card")])
 
 
 def photo_data(photo: DrafterBinaryFile | None, previous: str) -> str:
@@ -645,17 +745,23 @@ def save_filament(state: State, uid: int, brand: str, material: str, color: str,
                 if other.uid != uid:
                     if uid:
                         raise ValueError("That spool type already exists; adjust its quantity instead.")
+                    # Check the combined count before changing the existing spool record.
+                    combined = whole_number(str(other.quantity + count))
                     other.quantity += count
+                    other.quantity = combined
                     state.message = "Matching spool type found; quantity added to its existing entry."
+                    state.message_is_error = False
                     return filament(state)
         replacement = StockItem(uid or allocate_id(state), f"{brand.strip()} {material.strip()} {color.strip()}",
                                 category.strip(), count, desired, 0, brand.strip(), material.strip(),
                                 color.strip(), location.strip(), notes.strip(), picture, 0)
         replace_stock(state.filaments, replacement)
         state.message = "Filament inventory saved."
+        state.message_is_error = False
         return filament(state)
     except ValueError as error:
         state.message = str(error)
+        state.message_is_error = True
         return stock_form(state, "filament", uid)
 
 
@@ -686,6 +792,7 @@ def save_product(state: State, uid: int, name: str, category: str,
                  notes: str = "", linked_file: str = "None", photo: DrafterBinaryFile | None = None,
                  active: bool = True, retired: bool = False, discontinued: bool = False, testing: bool = False,
                 **unused: object) -> Page:
+                lifecycle: str = "", **unused: object) -> Page:
     """Save a product tile without linking stock changes to money."""
     remember_form(state, "stock", locals())
     try:
@@ -700,14 +807,18 @@ def save_product(state: State, uid: int, name: str, category: str,
         if file_id and get_file(state, file_id) is None:
             raise ValueError("Choose an existing model file.")
         lifecycle = chosen_lifecycle(active, retired, discontinued, testing)
+        lifecycle = valid_lifecycle(lifecycle) if lifecycle else chosen_lifecycle(active, retired, discontinued, testing)
         replacement = StockItem(uid or allocate_id(state), name.strip(), category.strip(), count,
                                 desired, cents, "", "", "", location.strip(), notes.strip(), picture, file_id)
         replacement.lifecycle = lifecycle
         replace_stock(state.products, replacement)
         state.message = "Product inventory saved."
+        state.message = "Inventory saved."
+        state.message_is_error = False
         return products(state)
     except ValueError as error:
         state.message = str(error)
+        state.message_is_error = True
         return stock_form(state, "product", uid)
 
 
@@ -727,11 +838,17 @@ def change_stock(state: State, kind: str, uid: int, delta: int,
     item = find_stock(state, kind, uid)
     if item is None or delta not in (-1, 1):
         state.message = "Select an existing item and a +1 or −1 adjustment."
+        state.message_is_error = True
+    elif delta > 0 and item.quantity + delta > MAX_STOCK:
+        state.message = "Stock cannot exceed 999."
+        state.message_is_error = True
     elif item.quantity + delta < 0:
         state.message = "Stock is already zero. The catalog entry is kept for restocking."
+        state.message_is_error = True
     else:
         item.quantity += delta
         state.message = f"{item.name}: stock is now {item.quantity}."
+        state.message_is_error = False
     return filament(state) if kind == "filament" else products(state)
 
 
@@ -742,6 +859,7 @@ def confirm_remove(state: State, kind: str, uid: int,
     item = find_stock(state, kind, uid)
     if item is None:
         state.message = "That entry no longer exists."
+        state.message_is_error = True
         return index(state)
     return shell(state, "Remove catalog entry?", [
         Text(f"Remove {item.name}, currently {item.quantity} in stock? This removes its entire record."),
@@ -759,6 +877,7 @@ def remove_stock(state: State, kind: str, uid: int, **unused: object) -> Page:
             items.pop(position)
             break
     state.message = "Catalog entry removed."
+    state.message_is_error = False
     return filament(state) if kind == "filament" else products(state)
 
 
@@ -831,6 +950,7 @@ def budget(state: State, **unused: object) -> Page:
         Button("Add income / cost", entry_form, {"uid": 0}),
         exchange_controls(state, "budget"), monthly_chart(state),
         Div([field("Search budget records", TextBox("query", state.budget_query)),
+        Div([field("Search budget records", search_input(state.budget_query, state.entries, "budget")),
              Button("Search budget", search_budget)], classes="filters"),
         Div([field("Opening balance ($)", TextBox("opening", f"{state.opening_balance / 100:.2f}")),
              field("Report through date (YYYY-MM-DD)", DateInput("through", state.report_date)),
@@ -856,8 +976,10 @@ def budget_settings(state: State, opening: str, through: str,
         valid_date(through)
         state.opening_balance, state.report_date = cents, through
         state.message = "Budget summary updated."
+        state.message_is_error = False
     except ValueError as error:
         state.message = str(error)
+        state.message_is_error = True
     return budget(state)
 
 
@@ -890,6 +1012,7 @@ def entry_form(state: State, uid: int,
     entry = find_entry(state, uid)
     if uid and entry is None:
         state.message = "That financial record no longer exists."
+        state.message_is_error = True
         return budget(state)
     selected_frequency = state.draft.get("frequency", entry.frequency if entry else "Once")
     return shell(state, "Edit budget record" if entry else "Add income or cost", [
@@ -900,6 +1023,8 @@ def entry_form(state: State, uid: int,
             field("Category", preset("category", ["Supplies", "Filament", "Equipment", "Licensing",
                                                    "Rent", "Utilities", "Sales", "Other"],
                                       entry.category if entry else "Supplies")),
+            field("Category", preset("category", list(BUDGET_CATEGORIES),
+                                      entry.category if entry else "Material")),
             field("Amount ($)", TextBox("amount",
                   f"{entry.amount / 100:.2f}" if entry else "0.00", kind="number", min=0, step="0.01")),
             field("Type", SelectBox("kind", ["Expense", "Income"], entry.kind if entry else "Expense")),
@@ -916,6 +1041,7 @@ def entry_form(state: State, uid: int,
             field("Notes", TextArea("notes", entry.notes if entry else "")),
             field("Active commitment", CheckBox("active", entry.active if entry else True)),
             Button("Save budget record", save_entry, {"uid": uid}),
+            Button("Back to budget", budget),
         ], classes="card"),
     ])
 
@@ -956,12 +1082,15 @@ def save_entry(state: State, uid: int, description: str, category: str, amount: 
             if state.entries[position].uid == uid:
                 state.entries[position] = replacement
                 state.message = "Budget record updated."
+                state.message_is_error = False
                 return budget(state)
         state.entries.append(replacement)
         state.message = "Budget record added."
+        state.message_is_error = False
         return budget(state)
     except ValueError as error:
         state.message = str(error)
+        state.message_is_error = True
         return entry_form(state, uid)
 
 
@@ -1006,12 +1135,14 @@ def pay_form(state: State, uid: int, **unused: object) -> Page:
     entry = find_entry(state, uid)
     if entry is None or entry.status != "Planned" or not entry.active:
         state.message = "Choose an active planned record."
+        state.message_is_error = True
         return budget(state)
     return shell(state, "Record payment or receipt", [
         Text(entry.description),
         field("Actual amount ($)", TextBox("amount", f"{entry.amount / 100:.2f}")),
         field("Actual payment date (YYYY-MM-DD)", DateInput("paid_date", state.report_date)),
         Button("Confirm recorded payment", record_payment, {"uid": uid, "expected_due": entry.due}),
+        Button("Back to budget", budget),
     ])
 
 
@@ -1044,8 +1175,10 @@ def record_payment(state: State, uid: int, expected_due: str, amount: str, paid_
             if entry.end and following > entry.end:
                 entry.active = False
         state.message = "Payment recorded. Inventory was not changed."
+        state.message_is_error = False
     except ValueError as error:
         state.message = str(error)
+        state.message_is_error = True
     return budget(state)
 
 
@@ -1131,6 +1264,15 @@ def lifecycle_fields(current: str) -> list:
     for value in LIFECYCLES:
         result.append(field(value, CheckBox(value.lower(), current == value)))
     return result
+    """Show the requested choices and preserve a status saved by an older version."""
+    return [field("Status", preset("lifecycle", list(LIFECYCLES), current))]
+
+
+def valid_lifecycle(value: str) -> str:
+    """Accept current statuses and existing records from the checkbox version."""
+    if value not in LIFECYCLES + LEGACY_STATUSES:
+        raise ValueError("Choose a status from the list.")
+    return value
 
 
 def chosen_lifecycle(active: bool, retired: bool, discontinued: bool, testing: bool) -> str:
@@ -1139,6 +1281,7 @@ def chosen_lifecycle(active: bool, retired: bool, discontinued: bool, testing: b
     # Pair each status label with its checkbox in the same order as the form.
     # zip takes one item from each sequence per step, such as ('Retired', True).
     for name, enabled in zip(LIFECYCLES, (active, retired, discontinued, testing)):
+    for name, enabled in zip(("Active", "Retired", "Discontinued", "Testing"), (active, retired, discontinued, testing)):
         if enabled:
             selected.append(name)
     if not selected:
@@ -1184,8 +1327,10 @@ def add_todo(state: State, task: str, **unused: object) -> Page:
     if task.strip():
         state.todos.append(Todo(allocate_id(state), task.strip()))
         state.message = "Task added."
+        state.message_is_error = False
     else:
         state.message = "Enter a task first."
+        state.message_is_error = True
     return todos(state)
 
 
@@ -1283,6 +1428,7 @@ def import_form(state: State, kind: str, **unused: object) -> Page:
         Text("Inventory matches brand/material/color or product name. Files match filename + version. "
              "Budget and tasks append new records each time; importing them twice creates duplicates."),
         Text("Status: Active, Retired, Discontinued or Testing. Budget: Income/Expense, Planned/Paid, "
+        Text("Status: Active, Retired, In-Development, Custom Order or Other. Budget: Income/Expense, Planned/Paid, "
              "Once/Monthly/Yearly. Dates: YYYY-MM-DD. Booleans: true/false. Prices and amounts are dollars."),
         Text("CSV omits photos, model bytes, product-to-file links and opening balance. "
              "Other websites may require mapping these columns to their own template."),
@@ -1290,6 +1436,8 @@ def import_form(state: State, kind: str, **unused: object) -> Page:
         field("CSV file", FileUpload("upload", accept=".csv")),
         field("Existing inventory quantities", SelectBox("mode", ["Replace counts", "Add counts"])),
         Button("Preview import", preview_import, {"kind": kind}),
+        Button("Back to records", {"files": files, "filaments": filament, "products": products,
+                                   "budget": budget, "todos": todos}[kind]),
     ])
 
 
@@ -1314,6 +1462,7 @@ def import_row(state: State, kind: str, row: dict, mode: str) -> None:
             name, category, status = row["name"], row["category"], row["status"]
             price, items = parse_money(row["price"]), state.products
             if not name or not category or category == "All" or status not in LIFECYCLES:
+            if not name or not category or category == "All" or status not in LIFECYCLES + LEGACY_STATUSES:
                 raise ValueError("Provide a name, category and valid lifecycle status.")
         old = None
         for item in items:
@@ -1322,6 +1471,7 @@ def import_row(state: State, kind: str, row: dict, mode: str) -> None:
         if old:
             # Add counts for a shipment. Replace counts for a full inventory recount.
             old.quantity = old.quantity + quantity if mode == "Add counts" else quantity
+            old.quantity = whole_number(str(old.quantity + quantity)) if mode == "Add counts" else quantity
             old.target, old.price, old.category = target, price, category
             old.lifecycle, old.notes = status, row["notes"]
         else:
@@ -1331,6 +1481,7 @@ def import_row(state: State, kind: str, row: dict, mode: str) -> None:
     elif kind == "files":
         if (not row["filename"].lower().endswith((".stl", ".3mf", ".gcode"))
                 or not row["version"] or row["status"] not in LIFECYCLES):
+                or not row["version"] or row["status"] not in LIFECYCLES + LEGACY_STATUSES):
             raise ValueError("Filename, version and valid status are required.")
         for item in state.files:
             if item.filename == row["filename"] and item.version == row["version"]:
@@ -1395,6 +1546,7 @@ def preview_import(state: State, kind: str, upload: DrafterBinaryFile | None,
         ])
     except (ValueError, UnicodeError, csv.Error) as error:
         state.message = str(error)
+        state.message_is_error = True
         return import_form(state, kind)
 
 
@@ -1403,6 +1555,7 @@ def confirm_import(state: State, **unused: object) -> Page:
     """Commit an already previewed batch once, then clear pending rows."""
     if not state.pending_rows:
         state.message = "No pending import."
+        state.message_is_error = True
         return index(state)
     working = deepcopy(state)
     try:
@@ -1410,10 +1563,12 @@ def confirm_import(state: State, **unused: object) -> Page:
             import_row(working, state.pending_kind, row, state.pending_mode)
     except ValueError as error:
         state.message = str(error)
+        state.message_is_error = True
         return index(state)
     state.files, state.filaments, state.products = working.files, working.filaments, working.products
     state.entries, state.todos, state.next_id = working.entries, working.todos, working.next_id
     state.message = f"Imported {len(state.pending_rows)} rows."
+    state.message_is_error = False
     state.pending_rows = []
     return index(state)
 
@@ -1423,6 +1578,7 @@ def cancel_import(state: State, **unused: object) -> Page:
     """Discard the preview without changing records."""
     state.pending_rows = []
     state.message = "Import cancelled."
+    state.message_is_error = False
     return index(state)
 
 
@@ -1467,6 +1623,7 @@ def batch_file_form(state: State, **unused: object) -> Page:
         field("Model files", FileUpload("uploads", accept=".stl,.3mf,.gcode", multiple=True)),
         field("Category", preset("category", ["Models", "G-code", "Other"], "Models")),
         field("Version", TextBox("version", "v1")), Button("Upload selected files", batch_upload),
+        Button("Back to files", files),
     ])
 
 
@@ -1480,9 +1637,11 @@ def batch_upload(state: State, uploads: list[DrafterBinaryFile], category: str,
         upload_file(working, upload, category, version, "", True)
         if sum(len(item.content) for item in working.files) == before:
             state.message = working.message
+            state.message_is_error = True
             return batch_file_form(state)
     state.files, state.next_id = working.files, working.next_id
     state.message = f"Uploaded {len(uploads)} files."
+    state.message_is_error = False
     return files(state)
 
 
@@ -1536,6 +1695,7 @@ body { background:#f3f5f2; color:#19342e; font-family:Segoe UI, sans-serif; }
 .hub .retired { border-color:#8290a3; background:#edf0f5; }
 .hub .discontinued { border-color:#be4551; background:#fff0f1; }
 .hub .testing { border-color:#c4911b; background:#fff8dd; }
+.hub .testing, .hub .in-development { border-color:#c4911b; background:#fff8dd; }
 .status-label { font-weight:700; margin:8px 0; }
 .bar { height:16px; background:#168a86; border-radius:3px; min-width:1px; }
 .expense-bar { background:#bb5665; }
@@ -1557,6 +1717,15 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .muted { color:#5e7067; font-size:14px; }
 .notice { background:#fff0ce; padding:12px 16px; border-radius:8px; margin:12px 0; }
 .message { background:#dceee3; padding:12px 16px; border-radius:8px; }
+/* Long names wrap within cards, including filenames with no spaces. */
+.hub { overflow-wrap:anywhere; }
+.cards > *, .card, .field { min-width:0; }
+.hub input, .hub select, .hub textarea { max-width:100%; }
+.hub .retired, .hub .discontinued, .hub .testing, .hub .in-development,
+.hub .custom-order, .hub .other { opacity:0.80; }
+.hub .custom-order { border-color:#5878ba; background:#edf3ff; }
+.hub .other { border-color:#9274a6; background:#f7effb; }
+.message.error { background:#ffe6e6; color:#8a2020; border:1px solid #b74040; }
 .field { margin:12px 0; }
 .field input:not([type=checkbox]), .field select, .field textarea {
  display:block; width:100%; box-sizing:border-box; max-width:620px; padding:10px;
@@ -1569,12 +1738,61 @@ h1,h2,h3 { color:#19342e; }
 """
 
 
-def run_tests() -> None:
-    """Run all Bakery tests without starting the website."""
-    from bakery import student_tests
-    # Bakery counts failures as comparisons run. Remember the starting count so the
-    # final check reports failures from this run, even if Python already ran other tests.
-    failures_before = student_tests.failures
+def test_feedback_changes() -> None:
+    """Check stock limits, dashboard tasks, red errors, and the Enter action."""
+    state = new_state()
+    save_product(state, 0, "Dragon", "Figures", "25", "999", "999")
+    change_stock(state, "product", 1, 1)
+    assert_equal(state.products[0].quantity, 999)
+    assert_equal(state.message_is_error, True)
+    assert_equal("message error" in str(products(state)), True)
+    change_stock(state, "product", 1, -1)
+    assert_equal(state.products[0].quantity, 998)
+    assert_equal(state.message_is_error, False)
+    save_product(state, 0, "Too many", "Figures", "25", "1000", "0")
+    assert_equal(len(state.products), 1)
+    save_filament(state, 0, "Bambu", "PLA", "Black", quantity="999")
+    save_filament(state, 0, "Bambu", "PLA", "Black", quantity="1")
+    assert_equal(state.filaments[0].quantity, 999)
+    data = csv_bytes("products", [dict(name="Dragon", category="Figures", price="25",
+                     quantity="2", target="999", status="Active", notes="")])
+    preview_import(state, "products", DrafterBinaryFile("stock.csv", data, "", len(data)), "Add counts")
+    assert_equal(state.pending_rows, [])
+    assert_equal(state.products[0].quantity, 998)
+    add_todo(state, "Dry the PLA")
+    assert_equal("Dry the PLA" in str(index(state)), True)
+    assert_equal(enter_action(products(state).content).url, "search_products")
+    assert_equal(enter_action(stock_form(state, "product", 1).content).url, "save_product")
+    assert_equal(enter_action(entry_form(state, 0).content).url, "save_entry")
+
+
+def test_status_dropdown_and_suggestions() -> None:
+    """Save the requested statuses and offer safe suggestions from actual records."""
+    state = new_state()
+    for status in LIFECYCLES:
+        save_product(state, 0, "Dragon", "Figures", "25", "1", "2", lifecycle=status)
+        assert_equal(state.products[-1].lifecycle, status)
+        upload_file(state, DrafterBinaryFile("dragon.stl", b"model", "", 5),
+                    "Figures", status, "", lifecycle=status)
+        assert_equal(state.files[-1].lifecycle, status)
+    save_file_details(state, state.files[0].uid, "Figures", "v2", "", lifecycle="Custom Order")
+    assert_equal(state.files[0].lifecycle, "Custom Order")
+    state.products[0].name = 'Dragon <red> "large"'
+    suggestions = str(search_input("", state.products, "products"))
+    assert_equal("&lt;red&gt;" in suggestions, True)
+    assert_equal("&quot;large&quot;" in suggestions, True)
+    assert_equal("Figures" in suggestions, True)
+    assert_equal("SelectBox('lifecycle'" in str(stock_form(state, "product", 1)), True)
+    assert_equal("Maintenance Materials" in str(entry_form(state, 0)), True)
+    data = csv_bytes("products", csv_rows(state, "products"))
+    other = new_state()
+    preview_import(other, "products", DrafterBinaryFile("stock.csv", data, "", len(data)), "Replace counts")
+    confirm_import(other)
+    assert_equal(other.message_is_error, False)
+
+
+if __name__ == "__main__":
+    # Bakery prints each result using sample records; the app starts with a fresh workspace.
     test_pages_and_forms()
     test_search_routes()
     test_upload_bytes_and_retire()
@@ -1591,20 +1809,12 @@ def run_tests() -> None:
     test_batch_files_and_catalog_attach()
     test_status_and_form_preservation()
     test_helper_examples()
-    # Bakery reports each comparison. A failing exit status also flags it in PyCharm.
-    if student_tests.failures > failures_before:
-        raise SystemExit(1)
-    print("All Bakery test groups passed.")
+    test_feedback_changes()
+    test_status_dropdown_and_suggestions()
 
-
-if __name__ == "__main__":
-    # Run the examples once per launch. Each test creates its own sample State.
-    run_tests()
-    # sys.argv contains the options passed to Python. --test finishes after the checks.
-    if "--test" not in sys.argv:
-        set_website_title("Tanka Hub")
-        add_website_css(STYLE)
-        if sys.platform != "emscripten":
-            set_site_information("Tanka Hub", "A 3D printing shop workspace.",
-                                 ["Drafter", "Bakery"], "PROJECT_SCOPE.md", [])
-        start_server(new_state())
+    set_website_title("Tanka Hub")
+    add_website_css(STYLE)
+    if sys.platform != "emscripten":
+        set_site_information("Tanka Hub", "A 3D printing shop workspace.",
+                             ["Drafter", "Bakery"], "PROJECT_SCOPE.md", [])
+    start_server(new_state())
